@@ -22,6 +22,7 @@ const HOME = path.join(os.homedir(), '.claude/feishu-bridge');
 const CONFIG = path.join(HOME, 'config.json');
 const STATE = path.join(HOME, 'state.json');
 const EVENTS = path.join(HOME, 'events');
+const LOG = path.join(HOME, 'bridge.log');
 const SETTINGS = path.join(os.homedir(), '.claude/settings.json');
 const LABEL = 'com.github.claude-code-feishu';
 const PLIST = path.join(os.homedir(), 'Library/LaunchAgents', LABEL + '.plist');
@@ -38,6 +39,37 @@ const writeJSON = (f, v) => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+// 断网时 SDK 和事件重试每几秒报一次同样的错：同一句话一小时内只记一次，恢复时记一句期间压下了多少条
+const quiet = new Map(); // 文本 → { at, n }
+function logOnce(...a) {
+  const t = a.join(' ');
+  const q = quiet.get(t);
+  if (q && Date.now() - q.at < 3600e3) { q.n++; return; }
+  log(...a, q?.n ? `（过去一小时又出现 ${q.n} 次）` : '');
+  quiet.set(t, { at: Date.now(), n: 0 });
+}
+function recovered(what) {
+  if (!quiet.size) return;
+  const n = [...quiet.values()].reduce((sum, q) => sum + q.n, 0);
+  quiet.clear();
+  log(`${what}，期间压下重复记录 ${n} 条`);
+}
+// SDK 的错误参数是嵌套数组和对象，摊平成一句话
+const flat = (m) => (Array.isArray(m) ? m.map(flat).join(' ') : m?.message ?? String(m));
+const sdkLogger = {
+  error: (m) => logOnce('[sdk]', flat(m)),
+  warn: (m) => logOnce('[sdk]', flat(m)),
+  info: (m) => { if (flat(m).includes('ws client ready')) recovered('飞书长连接已恢复'); },
+  debug: () => {}, trace: () => {},
+};
+// launchd 一直开着 bridge.log 往里追加，改名会让它接着写进旧文件，所以超过 1MB 时复制成 bridge.log.1 再清空
+function rotateLog() {
+  try {
+    if (fs.statSync(LOG).size < 1e6) return;
+    fs.copyFileSync(LOG, LOG + '.1');
+    fs.truncateSync(LOG, 0);
+  } catch {}
+}
 const stdin = async () => { let s = ''; for await (const c of process.stdin) s += c; return s; };
 
 const commands = { setup, install, uninstall, run, hook, inject };
@@ -132,7 +164,7 @@ function install() {
   console.log(`钩子已写入 ${SETTINGS}`);
   if (process.platform !== 'darwin') return console.log(`请用 systemd、pm2 等常驻运行：node ${SELF}`);
 
-  const out = path.join(HOME, 'bridge.log');
+  const out = LOG;
   fs.writeFileSync(PLIST, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -175,7 +207,7 @@ function launchctl(...args) {
 async function larkClient(cfg) {
   const lark = await import('@larksuiteoapi/node-sdk');
   const opts = { appId: cfg.app_id, appSecret: cfg.app_secret, domain: cfg.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu };
-  return { lark, opts, client: new lark.Client(opts) };
+  return { lark, opts, client: new lark.Client({ ...opts, logger: sdkLogger }) };
 }
 
 async function run() {
@@ -279,9 +311,12 @@ async function run() {
     try { files = fs.readdirSync(EVENTS).filter((f) => f.endsWith('.json')).sort(); } catch {}
     for (const f of files) {
       const p = path.join(EVENTS, f);
-      try { await handleEvent(JSON.parse(fs.readFileSync(p, 'utf8'))); } catch (e) {
-        log('event failed', f, e.message);
-        if (Date.now() - fs.statSync(p).mtimeMs < 3600e3) break; // 多半是断网，留着下一轮按顺序重试
+      try {
+        await handleEvent(JSON.parse(fs.readFileSync(p, 'utf8')));
+        recovered('事件恢复投递');
+      } catch (e) {
+        if (Date.now() - fs.statSync(p).mtimeMs < 3600e3) { logOnce('event failed', f, e.message); break; } // 多半是断网，留着下一轮按顺序重试
+        log('event dropped after 1h', f, e.message);
       }
       fs.rmSync(p, { force: true });
     }
@@ -363,11 +398,13 @@ async function run() {
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
   });
-  new lark.WSClient({ ...opts, loggerLevel: lark.LoggerLevel.warn }).start({ eventDispatcher: dispatcher });
+  new lark.WSClient({ ...opts, logger: sdkLogger, loggerLevel: lark.LoggerLevel.info }).start({ eventDispatcher: dispatcher });
 
   fs.mkdirSync(EVENTS, { recursive: true, mode: 0o700 });
   fs.watch(EVENTS, drain);
   setInterval(drain, 5000);
   drain();
+  rotateLog();
+  setInterval(rotateLog, 600e3);
   log('feishu bridge started');
 }

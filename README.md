@@ -102,7 +102,7 @@ node bridge.mjs install
 | `workdir` | 手机开新会话的工作目录，默认家目录 |
 | `permission_mode` | 手机开新会话的权限模式，默认 `bypassPermissions` |
 
-同目录下还有 `state.json`（会话 ↔ 话题映射）、`events/`（钩子投递的事件）、`bridge.log`。
+同目录下还有 `state.json`（会话 ↔ 话题映射）、`events/`（钩子投递的事件）、`bridge.log`（超过 1MB 转存为 `bridge.log.1`；断网时同样的报错一小时只记一次）。
 
 ```bash
 launchctl kickstart -k gui/$(id -u)/com.github.claude-code-feishu   # 重启
